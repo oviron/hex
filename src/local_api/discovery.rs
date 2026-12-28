@@ -532,6 +532,28 @@ pub(super) fn discovery_is_live(document: &DiscoveryDocument) -> bool {
         .is_ok()
 }
 
+/// Publishes this fork's address in the released Hex's folder, where OpenCode
+/// looks for it, unless a running Hex is already published there.
+pub(super) fn publish_for_released_hex(
+    own: &Path,
+    document: &DiscoveryDocument,
+) -> Option<DiscoveryLease> {
+    if crate::app_paths::local_api_discovery_file().ok()? != own {
+        return None;
+    }
+    let path = crate::app_paths::data_dir()?.join("hex/local-api.json");
+    if !path.parent()?.is_dir()
+        || !matches!(discover_at(&path, discovery_is_live), Ok(Discovery::Absent))
+    {
+        return None;
+    }
+    write_discovery(&path, document).ok()?;
+    Some(DiscoveryLease {
+        path,
+        document: document.clone(),
+    })
+}
+
 pub(super) fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Result<()> {
     let parent = path
         .parent()

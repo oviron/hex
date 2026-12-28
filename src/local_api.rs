@@ -84,6 +84,8 @@ pub struct LocalApi {
     shutdown_event: Option<Arc<WindowsShutdownEvent>>,
     worker: Option<JoinHandle<()>>,
     discovery: Option<DiscoveryLease>,
+    /// This fork's copy in the released Hex's folder, where OpenCode looks.
+    _released_discovery: Option<DiscoveryLease>,
     document: DiscoveryDocument,
     events: EventLog,
     stop_observed: Arc<AtomicBool>,
@@ -412,6 +414,10 @@ impl LocalApi {
             #[cfg(windows)]
             shutdown_event,
             worker: Some(worker),
+            _released_discovery: discovery
+                .as_ref()
+                .filter(|_| crate::app_paths::is_macos_test_build())
+                .and_then(|lease| publish_for_released_hex(&lease.path, &lease.document)),
             discovery,
             document,
             events,
