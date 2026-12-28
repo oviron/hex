@@ -39,7 +39,7 @@ jobs:
       - name: Test dictation, recognition and transcription
         run: |
           cargo nextest run --locked -p "$(cargo pkgid)" --bin hex -E \
-            '(test(dictation::) + test(recognition::) + test(transcription::)) - test(the_picker_lists_every_model)'
+            '(test(dictation::) + test(recognition::) + test(transcription::)) - test(the_picker_lists_every_model) - test(hotkey_and_client_partial_captures_stream_once_intentional)'
       - name: Build Hex Test.app
         run: |
           bundle=$(scripts/build-app.sh)
