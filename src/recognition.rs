@@ -45,7 +45,7 @@ use guards::paste_picker_paused;
 use guards::{Release, WarmRelease, capture_boundary, capture_refusal, paste_last_refusal};
 use hotkeys::{Hotkeys, Shortcut};
 use output::{finish_dictation, finish_dictation_with, interrupted_dictation};
-use programmatic::{log_programmatic_ended, programmatic_microphone_lost};
+use programmatic::{forward_partial, log_programmatic_ended, programmatic_microphone_lost};
 
 enum FinishResult {
     Discarded,
@@ -141,6 +141,10 @@ struct ProgrammaticDictation {
     owner_token: String,
     source: String,
     levels: SyncSender<DictationLevel>,
+    /// The client's text so far, when it asked for it.
+    partials: Option<SyncSender<crate::transcription::engine::Partial>>,
+    /// Keeps the recording's stream publishing while `partials` is wanted.
+    _live_text: Option<crate::dictation::live_text::ClientDemand>,
     audio: Option<SyncSender<DictationAudioChunk>>,
     /// The remote choice pinned before this capture's audio began; None is
     /// the local backend. Programmatic captures are audio-only.
@@ -470,9 +474,6 @@ pub fn listen(
                         partials,
                         reply,
                     }) => {
-                        // A programmatic capture doesn't stream here, so it
-                        // has no live text: a client's partials end at once.
-                        drop(partials);
                         if programmatic.is_some() || input.is_recording() || hotkeys.any_recording()
                         {
                             let _ = reply.send(Err("dictation-busy".into()));
@@ -487,7 +488,15 @@ pub fn listen(
                             crate::transcription::remote::CaptureOrigin::Programmatic,
                         );
                         let boundary = capture_boundary(&input, release.press);
-                        match input.start_programmatic(boundary) {
+                        // A remote model has no live text: its client's
+                        // partials end at once. The demand is held before the
+                        // capture starts, so its stream publishes from the
+                        // first audio.
+                        let partials = partials.filter(|_| remote.is_none());
+                        let live_text = partials
+                            .is_some()
+                            .then(crate::dictation::live_text::client_demand);
+                        match input.start_programmatic(boundary, live_text.is_some()) {
                             Ok(()) => {
                                 hotkeys.disarm_pending_gestures();
                                 crate::translate::interrupt();
@@ -505,6 +514,8 @@ pub fn listen(
                                     owner_token,
                                     source,
                                     levels,
+                                    partials,
+                                    _live_text: live_text,
                                     audio: None,
                                     remote,
                                     pressed_cold: release.press,
@@ -1227,6 +1238,13 @@ pub fn listen(
                             ),
                             Duration::from_secs(3),
                         );
+                    }
+                }
+                DictationAudioEvent::PartialReady { .. } => {
+                    if let Some(partial) = input.take_partial()
+                        && let Some(active) = programmatic.as_mut()
+                    {
+                        forward_partial(active, partial);
                     }
                 }
                 // Labs › Stop phrase: the capture heard its phrase twice and
@@ -2142,6 +2160,39 @@ mod tests {
     }
 
     #[test]
+    fn a_client_gets_its_text_so_far_until_it_leaves() {
+        let said = |stable: &str| crate::transcription::engine::Partial {
+            stable: stable.into(),
+            tentative: String::new(),
+        };
+        let (levels, _levels) = std::sync::mpsc::sync_channel(1);
+        let (partials, heard) = std::sync::mpsc::sync_channel(1);
+        let mut active = ProgrammaticDictation {
+            id: 1,
+            owner_token: "owner".into(),
+            source: "seer".into(),
+            levels,
+            partials: Some(partials),
+            _live_text: Some(crate::dictation::live_text::client_demand()),
+            audio: None,
+            remote: None,
+            pressed_cold: false,
+            last_level: Instant::now(),
+            lease_deadline: Instant::now() + LEASE,
+        };
+        forward_partial(&mut active, said("so the"));
+        // A client that hasn't read yet loses a text, not the subscription.
+        forward_partial(&mut active, said("so the plan"));
+        assert_eq!(heard.try_recv().unwrap().stable, "so the");
+        forward_partial(&mut active, said("so the plan for"));
+        assert_eq!(heard.try_recv().unwrap().stable, "so the plan for");
+        drop(heard);
+        forward_partial(&mut active, said("so the plan for today"));
+        assert!(active.partials.is_none());
+        assert!(active._live_text.is_none());
+    }
+
+    #[test]
     fn microphone_loss_keeps_a_programmatic_clip_for_finish() {
         let (levels, _levels) = std::sync::mpsc::sync_channel(1);
         let active = |id: u64, remote: Option<crate::transcription::remote::RemoteCapture>| {
@@ -2150,6 +2201,8 @@ mod tests {
                 owner_token: format!("owner-{id}"),
                 source: "seer".into(),
                 levels: levels.clone(),
+                partials: None,
+                _live_text: None,
                 audio: None,
                 remote,
                 pressed_cold: false,
@@ -2203,14 +2256,21 @@ mod tests {
         );
         assert!(lost.as_ref().is_some_and(|lost| lost.id == 1));
 
-        // A later loss supersedes an unfinished kept clip.
+        // A later loss supersedes an unfinished kept clip, and its live stream
+        // leaves the engine at once.
+        let (engine, commands) = crate::transcription::engine::TranscriptionEngine::for_test();
+        let stream = engine.begin().expect("the model streams");
         programmatic_microphone_lost(
             Some(active(3, None)),
-            Some(DictationClip::for_test(vec![0.25; 1_600])),
+            Some(DictationClip::for_test(vec![0.25; 1_600]).with_stream_for_test(stream)),
             "mic-gap",
             &mut lost,
             &mut completions,
         );
+        assert!(commands.try_iter().any(|command| matches!(
+            command,
+            crate::transcription::engine::Command::Cancel { .. }
+        )));
         assert!(lost.as_ref().is_some_and(|lost| lost.id == 3));
         assert_eq!(
             finished_error(&completions, 1).as_deref(),

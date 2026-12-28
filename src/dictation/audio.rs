@@ -15,7 +15,7 @@ use crate::dictation::{
     CHUNK_GAP_TOLERANCE, ClipSource, DictationCapture, DictationClip, Finish, MAX_PADDED_GAP,
 };
 use crate::suppression::PendingInputEvents;
-use crate::transcription::engine::TranscriptionEngine;
+use crate::transcription::engine::{Partial, TranscriptionEngine};
 
 mod bluetooth_policy;
 mod first_audio;
@@ -87,6 +87,11 @@ pub enum DictationAudioEvent {
     MaxDuration {
         capture_generation: u64,
     },
+    /// A client's capture has new text so far ([`DictationAudio::take_partial`]).
+    /// One is queued at a time: later text replaces the waiting one.
+    PartialReady {
+        capture_generation: u64,
+    },
 }
 
 /// A capture the microphone ended before its finish reached the owner.
@@ -124,12 +129,17 @@ struct State {
     recognition_generation: AtomicU64,
     outstanding_recognition_frames: Arc<AtomicU64>,
     capture_generation: AtomicU64,
+    /// The newest text of a client's capture, until its listener takes it.
+    partial: Mutex<Option<Partial>>,
 }
 
 #[derive(Clone, Copy)]
 enum CaptureKind {
     Hotkey,
-    Programmatic,
+    /// A client's recording; `live_text` when it asked for its text so far.
+    Programmatic {
+        live_text: bool,
+    },
 }
 
 enum Command {
@@ -445,8 +455,8 @@ impl DictationAudio {
         self.call(|reply| Command::PinMicrophone { device, reply })
     }
 
-    pub fn start_programmatic(&self, at: CaptureInstant) -> Result<()> {
-        if self.start_capture(at, CaptureKind::Programmatic)? {
+    pub fn start_programmatic(&self, at: CaptureInstant, live_text: bool) -> Result<()> {
+        if self.start_capture(at, CaptureKind::Programmatic { live_text })? {
             Ok(())
         } else {
             Err(eyre!("microphone-unavailable"))
@@ -585,6 +595,15 @@ impl DictationAudio {
         })
     }
 
+    /// Takes the newest text of a client's capture.
+    pub(crate) fn take_partial(&self) -> Option<Partial> {
+        self.state
+            .partial
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
     pub fn try_recv_event(&self) -> Option<DictationAudioEvent> {
         loop {
             let deferred = self
@@ -607,6 +626,7 @@ impl DictationAudio {
                 | DictationAudioEvent::StopPhrase {
                     capture_generation, ..
                 }
+                | DictationAudioEvent::PartialReady { capture_generation }
                 | DictationAudioEvent::MaxDuration { capture_generation } => {
                     Some(*capture_generation)
                 }
@@ -691,6 +711,7 @@ impl Owner {
             recognition_generation: AtomicU64::new(0),
             outstanding_recognition_frames: Arc::new(AtomicU64::new(0)),
             capture_generation: AtomicU64::new(0),
+            partial: Mutex::default(),
         });
         let capture = new_capture(
             if input.is_open() {
@@ -796,6 +817,12 @@ impl Owner {
                     return true;
                 }
                 self.state.capture_generation.fetch_add(1, Ordering::AcqRel);
+                // An earlier capture's text would keep this one's unannounced.
+                self.state
+                    .partial
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
                 if self.input.is_open() {
                     self.start_capture_at(kind, at);
                 } else {
@@ -1138,16 +1165,20 @@ impl Owner {
                     );
                 }
                 // Short taps and shortcut chords never reach the model; the
-                // stream starts with the backlog once the hold counts. Only
-                // hotkey captures stream; programmatic ones need no speed-up.
-                if matches!(
-                    self.slot,
+                // stream starts with the backlog once the hold counts. A
+                // programmatic capture streams only for a client that asked
+                // for its text so far; otherwise it needs no speed-up.
+                let (client, streams) = match self.slot {
                     CaptureSlot::Recording {
-                        kind: CaptureKind::Hotkey
-                    }
-                ) && self.capture.is_intentional()
+                        kind: CaptureKind::Hotkey,
+                    } => (false, self.capture.is_intentional() && !self.hotkey_remote),
+                    CaptureSlot::Recording {
+                        kind: CaptureKind::Programmatic { live_text },
+                    } => (true, live_text),
+                    _ => (false, false),
+                };
+                if streams
                     && !crate::dictation::screen_vocabulary::awaiting_read()
-                    && !self.hotkey_remote
                     && let Some(engine) = &self.engine
                 {
                     self.capture.begin_stream(engine);
@@ -1159,7 +1190,12 @@ impl Owner {
                         capture_generation: self.state.capture_generation.load(Ordering::Acquire),
                     });
                 }
-                if let Some(partial) = self.capture.report_live_text()
+                let partial = self.capture.report_live_text();
+                if client && let Some(partial) = &partial {
+                    self.publish_partial(partial.clone());
+                }
+                if let Some(partial) = partial
+                    && !client
                     && crate::labs::stop_phrase()
                 {
                     // Labs › Stop phrase: a capture whose committed words, or
@@ -1319,9 +1355,26 @@ impl Owner {
             CaptureKind::Hotkey => self
                 .capture
                 .start_hotkey_at(at, crate::dictation::hotkey_pre_roll(while_dictating)),
-            CaptureKind::Programmatic => self.capture.start_programmatic_at(at),
+            CaptureKind::Programmatic { .. } => self.capture.start_programmatic_at(at),
         }
         self.enter(CaptureSlot::Recording { kind });
+    }
+
+    /// Leaves a client's newest text for the listener, which hears of it once
+    /// however many arrive before it looks.
+    fn publish_partial(&self, partial: Partial) {
+        let waiting = self
+            .state
+            .partial
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(partial)
+            .is_some();
+        if !waiting {
+            let _ = self.events.send(DictationAudioEvent::PartialReady {
+                capture_generation: self.state.capture_generation.load(Ordering::Acquire),
+            });
+        }
     }
 
     /// Finishes a capture the microphone cut short at the last audio delivered
@@ -1338,7 +1391,7 @@ impl Owner {
         let keep_on_loss = matches!(
             self.slot,
             CaptureSlot::Recording {
-                kind: CaptureKind::Programmatic
+                kind: CaptureKind::Programmatic { .. }
             }
         );
         let started_at = self
@@ -1599,11 +1652,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hotkey_captures_stream_once_intentional_and_others_do_not() {
+    fn captures_stream_for_an_intentional_hotkey_or_a_client_that_wants_live_text() {
         use crate::transcription::engine::Command as EngineCommand;
-        for kind in [CaptureKind::Hotkey, CaptureKind::Programmatic] {
+        for kind in [
+            CaptureKind::Hotkey,
+            CaptureKind::Programmatic { live_text: false },
+            CaptureKind::Programmatic { live_text: true },
+        ] {
             for cancel in [false, true] {
-                let hotkey = matches!(kind, CaptureKind::Hotkey);
+                let client = matches!(kind, CaptureKind::Programmatic { live_text: true });
+                let streams = client || matches!(kind, CaptureKind::Hotkey);
                 let (engine, commands) = TranscriptionEngine::for_test();
                 let (mut owner, _input, _samples) = owner_for_test(true);
                 owner.engine = Some(Arc::new(engine));
@@ -1622,8 +1680,10 @@ pub(crate) mod tests {
                     });
                 };
                 chunk(&mut owner);
-                // A short tap or chord never reaches the model.
-                assert!(commands.try_iter().next().is_none());
+                // A short tap or chord never reaches the model; a client's
+                // recording counts at once.
+                let early = commands.try_iter().collect::<Vec<_>>();
+                assert_eq!(!early.is_empty(), client, "{cancel}");
                 control(&mut owner, |reply| Command::BecomeIntentional {
                     at: at + crate::dictation::MINIMUM_HOLD_DURATION,
                     reply,
@@ -1646,19 +1706,86 @@ pub(crate) mod tests {
                     };
                     stream = clip.take_stream();
                 }
-                let received = commands.try_iter().collect::<Vec<_>>();
+                let received = early
+                    .into_iter()
+                    .chain(commands.try_iter())
+                    .collect::<Vec<_>>();
                 let count = |matches: fn(&EngineCommand) -> bool| {
                     received.iter().filter(|command| matches(command)).count()
                 };
                 let begun = count(|command| matches!(command, EngineCommand::Begin { .. }));
                 let feeds = count(|command| matches!(command, EngineCommand::Feed { .. }));
                 let cancels = count(|command| matches!(command, EngineCommand::Cancel { .. }));
-                assert_eq!(begun, usize::from(hotkey), "{cancel}");
-                assert_eq!(feeds > 0, hotkey, "{cancel}");
-                assert_eq!(cancels, usize::from(hotkey && cancel), "{cancel}");
-                assert_eq!(stream.is_some(), hotkey && !cancel, "{cancel}");
+                assert_eq!(begun, usize::from(streams), "{cancel}");
+                assert_eq!(feeds > 0, streams, "{cancel}");
+                assert_eq!(cancels, usize::from(streams && cancel), "{cancel}");
+                assert_eq!(stream.is_some(), streams && !cancel, "{cancel}");
             }
         }
+    }
+
+    #[test]
+    fn a_clients_capture_reports_its_text_so_far() {
+        use crate::transcription::engine::Command as EngineCommand;
+        let (engine, commands) = TranscriptionEngine::for_test();
+        let (mut owner, input, _samples) = owner_for_test(true);
+        owner.engine = Some(Arc::new(engine.with_live_text()));
+        let at = capture_time();
+        let kind = CaptureKind::Programmatic { live_text: true };
+        assert!(control(&mut owner, |reply| Command::Start {
+            at,
+            kind,
+            reply
+        }));
+        let mut through = at;
+        let mut chunk = |owner: &mut Owner| {
+            through = through + Duration::from_millis(10);
+            owner.handle_input(RecoveringAudioInputEvent::Chunk {
+                samples: vec![0.25; 480],
+                captured_through: through,
+            });
+        };
+        chunk(&mut owner);
+        let partials = commands
+            .try_iter()
+            .find_map(|command| match command {
+                EngineCommand::Begin { partials, .. } => partials,
+                _ => None,
+            })
+            .expect("the client's recording opened a stream with partials");
+        partials.publish(Partial {
+            stable: "so the".into(),
+            tentative: " plan".into(),
+        });
+        chunk(&mut owner);
+        partials.publish(Partial {
+            stable: "so the plan".into(),
+            tentative: " for".into(),
+        });
+        chunk(&mut owner);
+        let ready = std::iter::from_fn(|| input.try_recv_event())
+            .filter(|event| matches!(event, DictationAudioEvent::PartialReady { .. }))
+            .count();
+        assert_eq!(ready, 1, "text waiting to be taken is announced once");
+        let heard = input
+            .take_partial()
+            .expect("the capture reports its text so far");
+        assert_eq!(heard.stable, "so the plan");
+        assert_eq!(heard.tentative, " for");
+
+        // Text nobody took never silences the next capture.
+        partials.publish(Partial {
+            stable: "so the plan for".into(),
+            tentative: String::new(),
+        });
+        chunk(&mut owner);
+        control(&mut owner, |reply| Command::Cancel { reply });
+        assert!(control(&mut owner, |reply| Command::Start {
+            at: at + Duration::from_secs(1),
+            kind,
+            reply
+        }));
+        assert!(input.take_partial().is_none());
     }
 
     #[test]
@@ -2489,7 +2616,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             input
-                .start_programmatic(capture_time())
+                .start_programmatic(capture_time(), false)
                 .unwrap_err()
                 .to_string(),
             "microphone-unavailable"
@@ -2776,7 +2903,7 @@ pub(crate) mod tests {
                     captured_through: at,
                 });
                 let kind = if programmatic {
-                    CaptureKind::Programmatic
+                    CaptureKind::Programmatic { live_text: false }
                 } else {
                     CaptureKind::Hotkey
                 };
@@ -2902,7 +3029,7 @@ pub(crate) mod tests {
         });
         assert!(control(&mut owner, |reply| Command::Start {
             at,
-            kind: CaptureKind::Programmatic,
+            kind: CaptureKind::Programmatic { live_text: false },
             reply
         }));
         owner.handle_input(RecoveringAudioInputEvent::Interrupted);
@@ -2926,7 +3053,7 @@ pub(crate) mod tests {
         });
         assert!(control(&mut owner, |reply| Command::Start {
             at,
-            kind: CaptureKind::Programmatic,
+            kind: CaptureKind::Programmatic { live_text: false },
             reply
         }));
         let delivered = at + Duration::from_millis(400);

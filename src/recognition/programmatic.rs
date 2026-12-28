@@ -1,11 +1,13 @@
 //! Programmatic dictation endings and microphone-loss recovery.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::TrySendError;
 
 use crate::dictation::DictationClip;
 use crate::dictation::service::{
     Completion, MICROPHONE_LOST, TerminalOutcome, remember_completion,
 };
+use crate::transcription::engine::Partial;
 
 use super::{LostProgrammaticDictation, ProgrammaticDictation};
 
@@ -17,6 +19,18 @@ pub(super) fn log_programmatic_ended(active: Option<ProgrammaticDictation>, outc
             outcome,
             "programmatic dictation ended"
         );
+    }
+}
+
+/// Hands a client its recording's text so far. A full queue drops it, as on
+/// Linux and Windows: the next text carries all of it. A client that left
+/// gets no more; the stream itself runs on until the recording ends.
+pub(super) fn forward_partial(active: &mut ProgrammaticDictation, partial: Partial) {
+    if let Some(partials) = &active.partials
+        && let Err(TrySendError::Disconnected(_)) = partials.try_send(partial)
+    {
+        active.partials = None;
+        active._live_text = None;
     }
 }
 
@@ -45,8 +59,11 @@ pub(super) fn programmatic_microphone_lost(
         log_programmatic_ended(Some(active), outcome);
         return;
     };
-    // A held clip must not defer background work until the owner finishes.
+    // A held clip must not defer background work until the owner finishes, nor
+    // keep its live stream open on the engine: `/finish` decodes the audio.
     drop(clip.take_capture_marker());
+    drop(clip.take_stream());
+    drop(clip.take_pause_chunks());
     tracing::warn!(
         dictation_id = active.id,
         source = active.source,

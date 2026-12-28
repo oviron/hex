@@ -352,6 +352,12 @@ impl DictationClip {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_stream_for_test(mut self, stream: LiveStream) -> Self {
+        self.stream = Some(Box::new(stream));
+        self
+    }
+
+    #[cfg(test)]
     pub fn for_test(samples: Vec<f32>) -> Self {
         Self {
             samples,
