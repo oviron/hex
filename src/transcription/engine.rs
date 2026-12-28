@@ -223,6 +223,10 @@ impl Job {
         let _ = self.reply.send(Reply::Started);
     }
 
+    fn stream_ended(&self) {
+        let _ = self.reply.send(Reply::StreamEnded);
+    }
+
     fn finish(self, result: Result<Transcribed, String>) {
         let _ = self.reply.send(Reply::Done(result));
     }
@@ -232,6 +236,8 @@ enum Reply {
     /// The engine began this job; its deadline starts now.
     Started,
     Done(Result<Transcribed, String>),
+    /// The live stream is over, so its finish deadline no longer applies.
+    StreamEnded,
 }
 
 #[derive(Debug)]
@@ -379,6 +385,7 @@ impl PendingTranscript {
             match self.reply.recv_timeout(timeout) {
                 Ok(Reply::Done(result)) => return result,
                 Ok(Reply::Started) => job_deadline = Some(Instant::now() + self.job),
+                Ok(Reply::StreamEnded) => stream_deadline = None,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err("transcription engine stopped".into());
                 }
@@ -503,6 +510,7 @@ impl TranscriptionEngine {
                 backend: None,
                 streams: true,
                 model_streams: true,
+                draft: false,
             })),
             dictating: Arc::default(),
             next_stream: AtomicU64::new(0),
@@ -532,6 +540,7 @@ impl TranscriptionEngine {
             backend: None,
             streams,
             model_streams: true,
+            draft: false,
         };
         (engine, receiver)
     }
@@ -1384,11 +1393,13 @@ impl Worker {
         };
         let trailing_silence = stream_trailing_silence(model);
         let closing_mark = stream_requires_closing_mark(model);
+        let draft = model.streams_a_draft();
         let opening_slack = stream_opening_slack(model);
         let ended = model.with_stream(&options, cancel, |stream| {
             let mut capped = PauseCap::new(stream, trailing_silence)
                 .ignoring_head(head_ignored)
-                .opening_slack(opening_slack);
+                .opening_slack(opening_slack)
+                .draft(draft);
             let ended = drive_stream(
                 id,
                 &mut capped,
@@ -1440,6 +1451,10 @@ impl Worker {
                     Err(_) if job.cancel.is_cancelled() => {
                         job.finish(Err("transcription was abandoned".into()));
                     }
+                    Err(reason) if reason == DRAFT_ONLY => {
+                        job.stream_ended();
+                        self.offline(clip, offline, Source::Offline, started, job);
+                    }
                     Err(reason) => {
                         tracing::warn!(%reason, "live stream unusable; transcribing the full clip");
                         self.offline(clip, offline, Source::Fallback(reason), started, job);
@@ -1483,8 +1498,9 @@ impl Worker {
         let Some(model) = self.slot.model_mut() else {
             return;
         };
+        let draft = model.streams_a_draft();
         let ended = model.with_stream(&options, cancel, |stream| {
-            drive_yielding(id, stream, commands, yielding, next)
+            drive_yielding(id, stream, draft, commands, yielding, next)
         });
         match ended {
             Ok(Some(command)) => next.push_back(command),
@@ -2784,7 +2800,14 @@ mod tests {
         }
         let state = yielding.0.clone();
         let mut fake = FakeStream::default();
-        let interrupted = drive_yielding(1, &mut fake, &relayed, yielding, &mut VecDeque::new());
+        let interrupted = drive_yielding(
+            1,
+            &mut fake,
+            false,
+            &relayed,
+            yielding,
+            &mut VecDeque::new(),
+        );
         assert!(interrupted.is_none());
         assert_eq!(finishing.join().unwrap(), Ok("streamed 4".into()));
         assert!(!state.open.load(Ordering::Acquire));
@@ -2818,7 +2841,7 @@ mod tests {
 
         let mut fake = FakeStream::default();
         let mut deferred = VecDeque::new();
-        let interrupted = drive_yielding(1, &mut fake, &commands, yielding, &mut deferred);
+        let interrupted = drive_yielding(1, &mut fake, false, &commands, yielding, &mut deferred);
         assert!(matches!(
             interrupted,
             Some(Command::Begin { stream: 2, .. })
@@ -2847,7 +2870,15 @@ mod tests {
             ..FakeStream::default()
         };
         assert!(
-            drive_yielding(1, &mut failing, &commands, yielding, &mut VecDeque::new()).is_none()
+            drive_yielding(
+                1,
+                &mut failing,
+                false,
+                &commands,
+                yielding,
+                &mut VecDeque::new()
+            )
+            .is_none()
         );
         assert!(
             !stream.open(),
@@ -2865,6 +2896,7 @@ mod tests {
             drive_yielding(
                 1,
                 &mut FakeStream::default(),
+                false,
                 &commands,
                 yielding,
                 &mut VecDeque::new()
@@ -3169,6 +3201,7 @@ mod tests {
                 backend: None,
                 streams: true,
                 model_streams: true,
+                draft: false,
             };
         }
 
@@ -3441,6 +3474,7 @@ mod tests {
             backend: None,
             streams: true,
             model_streams: true,
+            draft: false,
         };
     }
 
@@ -3485,6 +3519,114 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A draft stream is never pasted, so it opens only to show live words,
+    /// also while its model is parked; `HEX_STREAMING=1` still forces it.
+    #[test]
+    fn a_draft_stream_opens_only_for_live_text() {
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+        let loaded = HeldState::Loaded {
+            selection: None,
+            backend: None,
+            streams: true,
+            model_streams: true,
+            draft: true,
+        };
+        let parked = HeldState::Parked {
+            selection: TranscriptionSelection {
+                model: TranscriptionModelId::GigaAmV3,
+                language: "ru".into(),
+            },
+            streams: true,
+            model_streams: true,
+            draft: true,
+        };
+        for held in [loaded, parked] {
+            let (engine, _commands) = TranscriptionEngine::for_test();
+            *engine.held.lock().unwrap() = held.clone();
+            assert!(engine.begin_where(0, false).is_none());
+            assert!(engine.begin_where(0, true).is_some());
+
+            let (engine, commands) = TranscriptionEngine::for_test();
+            let engine = engine.with_live_text();
+            *engine.held.lock().unwrap() = held;
+            let _stream = engine
+                .begin_where(0, false)
+                .expect("live text needs the stream");
+            assert!(begun_partials(&commands).is_some());
+        }
+    }
+
+    /// A finished draft stream gives no text, so the whole clip decides, and
+    /// it isn't fed the rest or finalized first. A failed feed is still
+    /// reported as the reason.
+    #[test]
+    fn a_draft_stream_leaves_the_text_to_the_whole_clip() {
+        let mut fake = FakeStream::default();
+        let mut draft = PauseCap::new(&mut fake, 0).draft(true);
+        assert_eq!(
+            finish_stream(&mut draft, &[0.1; 8], 4),
+            Err(DRAFT_ONLY.into())
+        );
+        assert!(fake.fed.is_empty());
+
+        let clip = [0.1; 1_600];
+        for (fail_after, expected) in [
+            (None, DRAFT_ONLY),
+            (Some(0), "stream feed failed: native feed failed"),
+        ] {
+            let (engine, commands) = TranscriptionEngine::for_test();
+            let mut stream = engine.begin().unwrap();
+            stream.feed(&clip[..800]);
+            let _pending = engine
+                .finish_with(
+                    Some(stream),
+                    clip.to_vec(),
+                    Box::new(|_, _| Ok(String::new().into())),
+                )
+                .unwrap();
+            assert!(matches!(commands.try_recv(), Ok(Command::Begin { .. })));
+            let mut fake = FakeStream {
+                fail_after,
+                ..FakeStream::default()
+            };
+            let mut draft = PauseCap::new(&mut fake, 0).draft(true);
+            let ended = drive_stream(
+                1,
+                &mut draft,
+                &commands,
+                &AtomicBool::new(false),
+                None,
+                &mut VecDeque::new(),
+                &mut FeedStats::default(),
+            );
+            let StreamEnd::Finished { result, .. } = ended else {
+                panic!("the stream finished");
+            };
+            assert_eq!(result, Err(expected.into()));
+        }
+
+        let (engine, commands) = TranscriptionEngine::for_test();
+        let stream = engine.begin_yielding().unwrap();
+        let yielding = begun_yielding(&commands);
+        let worker = std::thread::spawn(move || {
+            let mut fake = FakeStream::default();
+            drive_yielding(
+                1,
+                &mut fake,
+                true,
+                &commands,
+                yielding,
+                &mut VecDeque::new(),
+            )
+            .is_none()
+        });
+        assert_eq!(
+            stream.finish(Duration::from_secs(5)),
+            Err(DRAFT_ONLY.into())
+        );
+        assert!(worker.join().unwrap());
     }
 
     /// `HEX_STREAMING=1` forces a live stream for diagnostics and CI even when
@@ -3540,6 +3682,7 @@ mod tests {
             backend: None,
             streams: false,
             model_streams: true,
+            draft: false,
         };
         assert_eq!(
             engine.stream_refusal(),
@@ -3555,6 +3698,7 @@ mod tests {
             backend: None,
             streams: false,
             model_streams: false,
+            draft: false,
         };
         assert_eq!(
             engine.stream_refusal(),
@@ -3573,6 +3717,7 @@ mod tests {
             backend: None,
             streams: false,
             model_streams: true,
+            draft: false,
         };
         assert_eq!(
             engine.stream_refusal(),
@@ -3593,6 +3738,7 @@ mod tests {
             backend: None,
             streams: false,
             model_streams: false,
+            draft: false,
         };
         assert_eq!(
             engine.stream_refusal(),
