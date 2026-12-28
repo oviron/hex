@@ -1,0 +1,54 @@
+name: Live app
+
+# This fork's own build of `live`: Hex Test.app for Apple silicon, ad-hoc
+# signed, published as a release of the fork.
+on:
+  push:
+    branches: [live]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-app
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      HEX_TEST_BUILD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: live-app
+          cache-on-failure: true
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2
+        with:
+          tool: cargo-nextest
+      - name: Install the Metal toolchain
+        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Test dictation, recognition and transcription
+        run: |
+          cargo nextest run --locked -p "$(cargo pkgid)" --bin hex -E \
+            '(test(dictation::) + test(recognition::) + test(transcription::)) - test(the_picker_lists_every_model)'
+      - name: Build Hex Test.app
+        run: |
+          bundle=$(scripts/build-app.sh)
+          "$bundle/Contents/MacOS/hex" --version
+          ditto -c -k --keepParent "$bundle" "$RUNNER_TEMP/Hex-Test-arm64.zip"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "live-$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/Hex-Test-arm64.zip" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Hex Test live-$GITHUB_RUN_NUMBER" \
+            --notes "Built from $GITHUB_SHA. Ad-hoc signed: after an update macOS asks for Microphone and Accessibility again."
