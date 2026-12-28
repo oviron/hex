@@ -125,7 +125,16 @@ impl Drop for LiveStream {
 /// The clip is authoritative: a stream fed well past its trimmed end, or one
 /// that produced nothing, is reported unusable so the caller falls back.
 /// The live stream as the worker drives it.
+/// Why a draft stream finished without its text: its model's whole-clip run
+/// decides instead, which is no failure.
+pub(super) const DRAFT_ONLY: &str = "the stream's text is only a draft";
+
 pub(super) trait StreamFeed {
+    /// Whether the text is only shown while audio arrives, so a finish ends
+    /// the stream with [`DRAFT_ONLY`] instead of finalizing it.
+    fn is_draft(&self) -> bool {
+        false
+    }
     fn feed(&mut self, samples: &[f32]) -> Result<(), String>;
     fn finalize(&mut self) -> Result<String, String>;
     fn partial(&self) -> Partial;
@@ -430,6 +439,8 @@ pub(super) struct PauseCap<'a, S> {
     /// Speech samples the stream may leave before its text starts, wider for
     /// a model whose first-word timestamp lags its audio.
     opening_slack: usize,
+    /// The stream's text is only a draft ([`StreamFeed::is_draft`]).
+    draft: bool,
 }
 
 impl<'a, S: StreamFeed> PauseCap<'a, S> {
@@ -449,6 +460,7 @@ impl<'a, S: StreamFeed> PauseCap<'a, S> {
             trailing_silence,
             head_ignored: 0,
             opening_slack: UNTRANSCRIBED_SLACK_SAMPLES,
+            draft: false,
         }
     }
 
@@ -456,6 +468,12 @@ impl<'a, S: StreamFeed> PauseCap<'a, S> {
     /// first-word timestamp lags its audio needs.
     pub(super) fn opening_slack(mut self, slack: usize) -> Self {
         self.opening_slack = slack;
+        self
+    }
+
+    /// Marks the stream's text as only a draft.
+    pub(super) fn draft(mut self, draft: bool) -> Self {
+        self.draft = draft;
         self
     }
 
@@ -538,6 +556,10 @@ impl<'a, S: StreamFeed> PauseCap<'a, S> {
 }
 
 impl<S: StreamFeed> StreamFeed for PauseCap<'_, S> {
+    fn is_draft(&self) -> bool {
+        self.draft
+    }
+
     fn raise_ignored_head(&mut self, head: usize) {
         self.head_ignored = self.head_ignored.max(head);
     }
@@ -835,12 +857,14 @@ pub(super) fn drive_stream(
 }
 
 /// Handles commands while yielding stream `id` is open, publishing its
-/// partial text after each feed. Background work is skipped and foreground
+/// partial text after each feed. A `draft` stream finishes without a text, so
+/// its owner transcribes the whole window. Background work is skipped and foreground
 /// work deferred, as in a dictation stream; any other command (a dictation
 /// begin or finish, model work, shutdown) closes it and is returned.
 pub(super) fn drive_yielding(
     id: u64,
     stream: &mut impl StreamFeed,
+    draft: bool,
     commands: &Receiver<Command>,
     yielding: Yielding,
     deferred: &mut VecDeque<Command>,
@@ -868,7 +892,11 @@ pub(super) fn drive_yielding(
             Command::Cancel { stream: s } if s == id => return None,
             Command::Cancel { .. } | Command::CancelChunks { .. } => {}
             Command::FinishYielding { stream: s, reply } if s == id => {
-                let _ = reply.send(stream.finalize());
+                let _ = reply.send(if draft {
+                    Err(DRAFT_ONLY.into())
+                } else {
+                    stream.finalize()
+                });
                 return None;
             }
             Command::FinishYielding { reply, .. } => {
@@ -893,6 +921,9 @@ pub(super) fn finish_stream(
             "the stream received {} ms past the clip's end",
             (fed - clip.len()) / 16
         ));
+    }
+    if stream.is_draft() {
+        return Err(DRAFT_ONLY.into());
     }
     if clip.len() > fed {
         stream

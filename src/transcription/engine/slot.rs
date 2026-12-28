@@ -18,6 +18,7 @@ pub(super) enum ModelSlot {
         selection: TranscriptionSelection,
         streams: bool,
         model_streams: bool,
+        draft: bool,
     },
     /// Reloading `selection` failed: retried on the next command that needs
     /// it, never claims to stream, and does not count as held.
@@ -40,6 +41,7 @@ impl ModelSlot {
             selection,
             streams,
             model_streams,
+            draft: false,
         }
     }
 
@@ -67,10 +69,12 @@ impl ModelSlot {
         let selection = model.gguf_selection()?.clone();
         let streams = model.stream_options().is_some();
         let model_streams = streams_somewhere(model, &selection);
+        let draft = model.streams_a_draft();
         *self = Self::Parked {
             selection: selection.clone(),
             streams,
             model_streams,
+            draft,
         };
         Some(selection)
     }
@@ -108,16 +112,19 @@ impl ModelSlot {
                     backend,
                     streams: model.stream_options().is_some(),
                     model_streams,
+                    draft: model.streams_a_draft(),
                 }
             }
             Self::Parked {
                 selection,
                 streams,
                 model_streams,
+                draft,
             } => HeldState::Parked {
                 selection: selection.clone(),
                 streams: *streams,
                 model_streams: *model_streams,
+                draft: *draft,
             },
             Self::ReloadFailed { .. } => HeldState::Empty,
         }
@@ -151,6 +158,8 @@ pub(super) enum HeldState {
         /// Whether the model streams on some device: `false` names the model,
         /// not the device, as the reason it doesn't stream.
         model_streams: bool,
+        /// Whether the stream's text is only shown, never pasted.
+        draft: bool,
     },
     /// Unloaded for idleness (Labs › Free memory when idle): still counts as
     /// held so callers never load a second copy, and reports no live device.
@@ -158,6 +167,7 @@ pub(super) enum HeldState {
         selection: TranscriptionSelection,
         streams: bool,
         model_streams: bool,
+        draft: bool,
     },
 }
 
@@ -196,9 +206,13 @@ impl HeldState {
     /// Whether a dictation with no live words to show should skip the held
     /// model's stream. Unified English's stream must end in a closing mark to
     /// be trusted, most don't, and the whole clip then runs after the stream's
-    /// own finalize, so decoding the clip once is faster (issue 1933).
+    /// own finalize, so decoding the clip once is faster (issue 1933). A draft
+    /// stream's text is never pasted at all.
     pub(super) fn skips_stream_without_live_text(&self) -> bool {
-        crate::transcription::requires_closing_mark(self.selection().map(|held| held.model))
+        matches!(
+            self,
+            Self::Loaded { draft: true, .. } | Self::Parked { draft: true, .. }
+        ) || crate::transcription::requires_closing_mark(self.selection().map(|held| held.model))
     }
 
     pub(super) fn backend(&self) -> Option<SpeechBackend> {
