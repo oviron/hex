@@ -420,6 +420,13 @@ impl OfflineGgufSession {
         self.supports_streaming
     }
 
+    /// Whether this model's live words are only a draft: GigaAM v4's chunked
+    /// decode makes more mistakes than its whole-clip run, which takes a
+    /// fraction of a second, so the clip decides the pasted text.
+    pub(crate) fn streams_a_draft(&self) -> bool {
+        self.architecture == "gigaam" && self.supports_streaming
+    }
+
     /// The stream geometry this model streams with, as the last probe found
     /// it.
     pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {

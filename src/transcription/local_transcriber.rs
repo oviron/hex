@@ -653,6 +653,12 @@ impl LocalTranscriber {
         self.session.stream_options()
     }
 
+    /// Whether this model's live words are only a draft and the whole clip
+    /// decides the pasted text, as GigaAM v4's are.
+    pub(crate) fn streams_a_draft(&self) -> bool {
+        self.session.streams_a_draft()
+    }
+
     /// Whether this model's family can stream on some device.
     pub(crate) fn supports_streaming(&self) -> bool {
         self.session.supports_streaming()
